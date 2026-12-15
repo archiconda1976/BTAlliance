@@ -10,6 +10,7 @@ from collections.abc import Callable
 from homeassistant.components.light import (
     ATTR_BRIGHTNESS,
     ATTR_COLOR_TEMP_KELVIN,
+    ATTR_EFFECT,
     ATTR_RGB_COLOR,
     ColorMode,
     LightEntity,
@@ -24,6 +25,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
+from .animations import EFFECT_LIST
 from .const import DOMAIN, CONF_MESH_NAME, BROADCAST_ADDRESS, MAX_CONNECTION_RETRIES
 from .coordinator import BTAllianceMeshCoordinator
 from .device_info import apply_device_metadata, sync_device_info
@@ -178,7 +180,8 @@ class BTAllianceMeshLight(CoordinatorEntity, LightEntity):
     _attr_has_entity_name = True
     _attr_supported_color_modes = {ColorMode.RGB, ColorMode.COLOR_TEMP}
     _attr_color_mode = ColorMode.RGB
-    _attr_supported_features = LightEntityFeature(0)
+    _attr_supported_features = LightEntityFeature.EFFECT
+    _attr_effect_list = EFFECT_LIST
     _attr_min_color_temp_kelvin = 2700  # warm
     _attr_max_color_temp_kelvin = 6500  # cool
 
@@ -250,6 +253,11 @@ class BTAllianceMeshLight(CoordinatorEntity, LightEntity):
         return None
 
     @property
+    def available(self) -> bool:
+        """Return False while nothing reaches the mesh, such as when the fixtures have no power."""
+        return super().available and self.coordinator.login_valid
+
+    @property
     def extra_state_attributes(self) -> dict[str, Any]:
         """Network, physical identity, and firmware details for a mesh light."""
         return self.coordinator.get_device_metadata(self._mesh_addr)
@@ -297,6 +305,12 @@ class BTAllianceMeshLight(CoordinatorEntity, LightEntity):
             return kelvin
         return None
     
+    @property
+    def effect(self) -> str | None:
+        """Return the effect last started from here."""
+        effects = self.coordinator.active_effects
+        return effects.get(self._mesh_addr) or effects.get(BROADCAST_ADDRESS)
+
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn the light on."""
         _LOGGER.debug("Turn on light %d with kwargs: %s", self._mesh_addr, kwargs)
@@ -322,8 +336,11 @@ class BTAllianceMeshLight(CoordinatorEntity, LightEntity):
             await self.coordinator.async_set_color_temp(self._mesh_addr, ct_pct)
             self._attr_color_mode = ColorMode.COLOR_TEMP
         
+        elif ATTR_EFFECT in kwargs:
+            await self.coordinator.async_start_effect(self._mesh_addr, kwargs[ATTR_EFFECT])
+
         # If no specific attributes, just turn on
-        if not any(k in kwargs for k in [ATTR_BRIGHTNESS, ATTR_RGB_COLOR, ATTR_COLOR_TEMP_KELVIN]):
+        if not any(k in kwargs for k in [ATTR_BRIGHTNESS, ATTR_RGB_COLOR, ATTR_COLOR_TEMP_KELVIN, ATTR_EFFECT]):
             await self.coordinator.async_turn_on(self._mesh_addr)
         
         # Update state
@@ -369,11 +386,6 @@ class BTAllianceGroupLight(BTAllianceMeshLight):
         return self.coordinator.get_group_metadata(self._mesh_addr)
 
     @property
-    def color_mode(self):
-        state = self.coordinator.get_light_state(self._mesh_addr)
-        return state.get('color_mode') if state else None
-
-    @property
     def color_temp_kelvin(self):
         state = self.coordinator.get_light_state(self._mesh_addr)
         percent = state.get('color_temp') if state else None
@@ -395,11 +407,14 @@ class BTAllianceGroupLight(BTAllianceMeshLight):
             operations.append(self.coordinator.async_set_color_temp(self._mesh_addr, percent))
         if ATTR_BRIGHTNESS in kwargs:
             operations.append(self.coordinator.async_set_brightness(self._mesh_addr, kwargs[ATTR_BRIGHTNESS]))
-        if not operations:
+        has_effect = ATTR_EFFECT in kwargs and ATTR_RGB_COLOR not in kwargs and ATTR_COLOR_TEMP_KELVIN not in kwargs
+        if not operations and not has_effect:
             operations.append(self.coordinator.async_turn_on(self._mesh_addr))
         results = await asyncio.gather(*operations)
         if not all(results):
             raise HomeAssistantError('A mesh group command could not be sent')
+        if has_effect:
+            await self.coordinator.async_start_effect(self._mesh_addr, kwargs[ATTR_EFFECT])
         self.async_write_ha_state()
 
     async def async_turn_off(self, **kwargs):
@@ -548,7 +563,10 @@ class BTAllianceBroadcastLight(BTAllianceMeshLight):
             self._broadcast_color_temp_kelvin = kelvin
             self._broadcast_rgb_color = None
 
-        if not any(k in kwargs for k in [ATTR_BRIGHTNESS, ATTR_RGB_COLOR, ATTR_COLOR_TEMP_KELVIN]):
+        elif ATTR_EFFECT in kwargs:
+            await self.coordinator.async_start_effect(BROADCAST_ADDRESS, kwargs[ATTR_EFFECT])
+
+        if not any(k in kwargs for k in [ATTR_BRIGHTNESS, ATTR_RGB_COLOR, ATTR_COLOR_TEMP_KELVIN, ATTR_EFFECT]):
             await self.coordinator.async_broadcast_turn_on()
 
         self._broadcast_is_on = True

@@ -124,6 +124,64 @@ Bluetooth write is not an end-device delivery acknowledgment.
 including HA-excluded devices and potentially neighboring installations.**
 HA exclusions and groups are not network-security boundaries.
 
+### Animations
+
+Light, group and all-light entities offer fade and jump effects, plus the animations the fixtures come with. The fixtures store and play them by themselves, so nothing is sent while they run. Fixtures do not report what they are playing, so the shown effect is the last one started from Home Assistant.
+
+For other colors, or a whole scene, use `btalliance.run_sequence`. It sends steps once each, in order, which is much faster than separate light actions. Store animations first, then start them together:
+
+```yaml
+action: btalliance.run_sequence
+data:
+  steps:
+    - {mesh_address: 65535, "on": true}
+    - mesh_address: 65535
+      store_animation:
+        colors: [[255, 0, 0], [0, 255, 0]]   # two to eight
+        transition: fade                      # or jump
+        timing: 100                           # 49 (fast) to 166 (slow)
+    - {mesh_address: 65535, play_animation: 2}  # the number of colors
+```
+
+`mesh_address` is a light (1-254), a group, or 65535 for all. Packets are not confirmed, so repeat steps that must not be missed.
+
+Pure white, `[255, 255, 255]`, plays on the fixtures' white LEDs.
+
+To start one of the fixtures' own animations, use `play_built_in` with `spectrum`, `pulse`, `slow_pulse`, `strobe` or `color_pulse`. Nothing needs storing first. `strobe` flashes quickly. These and loops of more than three colors were found on a BL200 and may differ on other models.
+
+## iTimer Pro Power Timer
+
+Add the Alliance iTimer Pro as its own entry, with the six-digit PIN the itPRO app uses. It provides a **Power** switch for everything plugged into it and a **Program** picker. The timer keeps following its program after a manual change.
+
+The timer accepts one Bluetooth connection at a time. Home Assistant connects when it has something to ask, checks every five minutes, and lets go after eight seconds, so phone apps keep working. Keep the timer in range of a Bluetooth adapter or an active ESPHome proxy.
+
+Lights are unavailable while their power is off. They reconnect shortly after the switch turns it on.
+
+Home Assistant also keeps the timer's clock right, because the timer runs its programs by its own clock.
+
+### Programs
+
+Programs 1 and 2, Dusk to Dawn and Dusk to Midnight, are built in. You can add up to eight of your own. Each one turns the power on and off on chosen days:
+
+- `btalliance.get_power_timer_programs` returns the power state, sunrise and sunset, and every program with its schedule.
+- `btalliance.save_power_timer_program` adds a program, or changes one by its `program` number. It returns the number.
+- `btalliance.delete_power_timer_program` removes one. If it's running, the timer switches to Dusk to Midnight first.
+- `btalliance.select_power_timer_program` chooses a program by number. The Program picker does the same by name.
+
+A schedule turns on at a `time`, at `sunset` or at `sunrise`, and turns off at a `time`, at `sunrise`, or after a `duration` in minutes. Sun times can start up to 59 minutes early:
+
+```yaml
+action: btalliance.save_power_timer_program
+data:
+  days: [fri, sat]
+  turn_on: sunset
+  on_offset: 15
+  turn_off: time
+  off_time: "23:30"
+```
+
+Programs that itPRO gave more than one event are listed without a schedule and can't be changed here, because writing them hasn't been decoded.
+
 ## Import Legacy Android App Settings
 
 1. On an active hub, open **Configure > Import Legacy App Settings** and submit

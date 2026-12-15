@@ -8,7 +8,7 @@ from typing import Any
 import voluptuous as vol
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import Platform
+from homeassistant.const import CONF_ADDRESS, CONF_PIN, Platform
 from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
@@ -23,10 +23,13 @@ from .const import (
     CONF_PASSWORD,
     CONF_EXCLUDED_MESH_ADDRESSES,
     CONF_EXCLUDED_MAC_ADDRESSES,
-    CONF_DISCOVERY_MODE, DISCOVERY_PASSIVE,
+    CONF_DISCOVERY_MODE, DISCOVERY_PASSIVE, CONF_ENTRY_TYPE, ENTRY_TYPE_POWER_TIMER,
 )
 from .passive import PassiveNetworkMonitor
 from .coordinator import BTAllianceMeshCoordinator
+from .animations import SEQUENCE_SCHEMA
+from .power_timer import PROGRAM_SLOTS, PowerTimerClient, PowerTimerCoordinator
+from .timer_schedule import SCHEDULE_FIELDS, validate_schedule
 from .groups import validate_group_address
 from .share_settings import IMPORT_KEY, IMPORT_ENROLLMENT_VERSION, restore_pending_import
 from .discovery import parse_addresses, parse_macs, normalize_mac, validate_network_name, validate_password
@@ -34,6 +37,7 @@ from .discovery import parse_addresses, parse_macs, normalize_mac, validate_netw
 _LOGGER = logging.getLogger(__name__)
 
 PLATFORMS: list[Platform] = [Platform.BINARY_SENSOR, Platform.BUTTON, Platform.LIGHT]
+POWER_TIMER_PLATFORMS: list[Platform] = [Platform.SELECT, Platform.SWITCH]
 
 
 BROADCAST_RGB_SCHEMA = vol.Schema({
@@ -58,6 +62,74 @@ CLEANUP_DISCOVERED_LIGHTS_SCHEMA = vol.Schema({
     vol.Optional("keep_addresses", default=""): str,
     vol.Optional("require_validation", default=True): bool,
 })
+
+
+_PROGRAM = vol.All(vol.Coerce(int), vol.In(PROGRAM_SLOTS))
+
+POWER_TIMER_SCHEMA = vol.Schema({vol.Optional("entry_id"): str})
+POWER_TIMER_PROGRAM_SCHEMA = POWER_TIMER_SCHEMA.extend({vol.Required("program"): _PROGRAM})
+SAVE_POWER_TIMER_PROGRAM_SCHEMA = vol.All(
+    POWER_TIMER_SCHEMA.extend({vol.Optional("program"): _PROGRAM, **SCHEDULE_FIELDS}), validate_schedule)
+
+
+def _get_power_timer(hass: HomeAssistant, entry_id: str | None) -> PowerTimerCoordinator:
+    """Return the chosen power timer, or the only one."""
+    timers = {key: value for key, value in hass.data.get(DOMAIN, {}).items() if isinstance(value, PowerTimerCoordinator)}
+    if entry_id:
+        if entry_id not in timers:
+            raise HomeAssistantError("Unknown power timer entry_id")
+        return timers[entry_id]
+    if len(timers) != 1:
+        raise HomeAssistantError("Provide the entry_id of a power timer" if timers else "No power timer is configured")
+    return next(iter(timers.values()))
+
+
+async def _async_setup_power_timer(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Set up an iTimer Pro."""
+    client = PowerTimerClient(hass, entry.data[CONF_ADDRESS], entry.data[CONF_PIN])
+    coordinator = PowerTimerCoordinator(hass, entry, client)
+    try:
+        await coordinator.async_config_entry_first_refresh()
+    except Exception:
+        await client.async_close()
+        raise
+    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
+
+    async def handle_get_programs(call: ServiceCall) -> dict[str, Any]:
+        timer = _get_power_timer(hass, call.data.get("entry_id"))
+        await timer.async_refresh()
+        if not timer.last_update_success:
+            raise HomeAssistantError("The power timer did not answer")
+        data = timer.data or {}
+        return {"is_on": data.get("is_on"), "active_program": data.get("active_program"),
+                "sunrise": data.get("sunrise"), "sunset": data.get("sunset"), "programs": timer.program_list()}
+
+    async def handle_save_program(call: ServiceCall) -> dict[str, Any]:
+        timer = _get_power_timer(hass, call.data.get("entry_id"))
+        fields = {key: value for key, value in call.data.items() if key not in ("entry_id", "program")}
+        return {"program": await timer.async_save_program(call.data.get("program"), fields)}
+
+    async def handle_delete_program(call: ServiceCall) -> None:
+        timer = _get_power_timer(hass, call.data.get("entry_id"))
+        await timer.async_delete_program(call.data["program"])
+
+    async def handle_select_program(call: ServiceCall) -> None:
+        timer = _get_power_timer(hass, call.data.get("entry_id"))
+        if call.data["program"] not in ((timer.data or {}).get("programs") or {}):
+            raise HomeAssistantError("The power timer has no such program")
+        await timer.async_select_program(call.data["program"])
+
+    services = (
+        ("get_power_timer_programs", handle_get_programs, POWER_TIMER_SCHEMA, SupportsResponse.ONLY),
+        ("save_power_timer_program", handle_save_program, SAVE_POWER_TIMER_PROGRAM_SCHEMA, SupportsResponse.OPTIONAL),
+        ("delete_power_timer_program", handle_delete_program, POWER_TIMER_PROGRAM_SCHEMA, SupportsResponse.NONE),
+        ("select_power_timer_program", handle_select_program, POWER_TIMER_PROGRAM_SCHEMA, SupportsResponse.NONE),
+    )
+    for name, handler, schema, response in services:
+        if not hass.services.has_service(DOMAIN, name):
+            hass.services.async_register(DOMAIN, name, handler, schema=schema, supports_response=response)
+    await hass.config_entries.async_forward_entry_setups(entry, POWER_TIMER_PLATFORMS)
+    return True
 
 
 def _parse_mesh_addresses(value: Any) -> set[int]:
@@ -97,11 +169,13 @@ async def _get_coordinator(
     entry_id = call.data.get("entry_id")
     if entry_id in coordinators and isinstance(coordinators[entry_id], PassiveNetworkMonitor):
         raise HomeAssistantError('Passive monitors cannot send device commands')
+    if entry_id in coordinators and isinstance(coordinators[entry_id], PowerTimerCoordinator):
+        raise HomeAssistantError('This entry is a power timer, not a light network')
     if entry_id and entry_id in coordinators:
         return coordinators[entry_id]
     if entry_id:
         raise HomeAssistantError("Unknown BTAlliance hub entry_id")
-    active = [hub for hub in coordinators.values() if not isinstance(hub, PassiveNetworkMonitor)]
+    active = [hub for hub in coordinators.values() if not isinstance(hub, (PassiveNetworkMonitor, PowerTimerCoordinator))]
     if len(active) == 1:
         return active[0]
     if not active:
@@ -115,6 +189,9 @@ async def _get_coordinator(
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up BTAlliance Mesh Lights from a config entry."""
     _LOGGER.debug("Setting up BTAlliance entry: %s", entry.entry_id)
+
+    if entry.data.get(CONF_ENTRY_TYPE) == ENTRY_TYPE_POWER_TIMER:
+        return await _async_setup_power_timer(hass, entry)
 
     if entry.options.get(CONF_DISCOVERY_MODE, entry.data.get(CONF_DISCOVERY_MODE)) == DISCOVERY_PASSIVE:
         monitor = PassiveNetworkMonitor(hass, entry)
@@ -201,6 +278,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             raise HomeAssistantError("Explicit confirmation is required for a device network change")
         return await hub.async_manage_device(call.data["mac_address"], operation,
                                              call.data.get("new_mesh_name"), call.data.get("new_password", "2846"))
+
+    async def handle_run_sequence(call: ServiceCall) -> None:
+        hub = await _get_coordinator(hass, call)
+        await hub.async_run_sequence(call.data["steps"])
+
+    if not hass.services.has_service(DOMAIN, "run_sequence"):
+        hass.services.async_register(DOMAIN, "run_sequence", handle_run_sequence, schema=SEQUENCE_SCHEMA)
 
     async def handle_query_firmware(call: ServiceCall) -> None:
         hub = await _get_coordinator(hass, call)
@@ -387,6 +471,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
     _LOGGER.debug("Unloading BTAlliance entry: %s", entry.entry_id)
+
+    if entry.data.get(CONF_ENTRY_TYPE) == ENTRY_TYPE_POWER_TIMER:
+        unloaded = await hass.config_entries.async_unload_platforms(entry, POWER_TIMER_PLATFORMS)
+        if unloaded:
+            await hass.data[DOMAIN].pop(entry.entry_id).client.async_close()
+        return unloaded
 
     passive = entry.data.get(CONF_DISCOVERY_MODE) == DISCOVERY_PASSIVE
     unload_ok = await hass.config_entries.async_unload_platforms(

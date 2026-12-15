@@ -607,3 +607,15 @@ async def test_option_settings_preserve_identity_and_cache(monkeypatch, tmp_path
     assert result["data"]["firmware_cache"] == entry.options["firmware_cache"]
     assert result["data"]["discovered_light_mesh_addresses"] == "3"
     hub.apply_exclusions.assert_called_once_with({16}, set())
+
+
+def test_full_status_reads_a_switched_off_light_as_off(monkeypatch):
+    """Captured from a BL200: the luminance byte keeps 100 while the light is off."""
+    from custom_components.btalliance.protocol import TelinkCrypto
+    off = bytearray.fromhex("452c2b0c006f8fdb110200000000000064000300")
+    on = bytearray.fromhex("c47cca0f0072badb1102ff000000000064000100")
+    for packet, expected in ((off, False), (on, True)):
+        monkeypatch.setattr(TelinkCrypto, "decrypt_response", lambda *_, p=packet: p)
+        parsed = protocol().parse_notification(bytearray(20))
+        assert parsed['is_on'] is expected
+        assert parsed['luminance'] == 100

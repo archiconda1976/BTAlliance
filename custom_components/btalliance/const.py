@@ -71,6 +71,10 @@ DISCOVERY_PASSIVE: Final = "passive"
 CONF_MESH_GROUPS: Final = "mesh_groups"
 COMMAND_GROUP_MEMBERSHIP: Final = 0xD7
 COMMAND_QUERY_GROUPS: Final = 0xDD
+COMMAND_STORE_ANIMATION: Final = 0xFD
+MODE_PLAY_ANIMATION: Final = 0x0A
+CONF_ENTRY_TYPE: Final = "entry_type"
+ENTRY_TYPE_POWER_TIMER: Final = "power_timer"
 NOTIFY_GROUPS: Final = 0xD4
 
 # BLE advertisement matching

@@ -83,7 +83,7 @@ def is_relay_device(device: dict[str, Any]) -> bool:
     """Identify relays from the vendor's advertised type, never the mesh address."""
     from .device_types import device_type_name
 
-    return device_type_name(device.get('device_type')) == 'Relay'
+    return device_type_name(device.get('device_type')) in ('Relay', 'BTRE_SM-bt', 'BTRE-bt')
 
 
 def discovered_devices(hass: HomeAssistant) -> dict[str, dict[str, Any]]:

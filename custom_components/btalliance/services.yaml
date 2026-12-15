@@ -302,3 +302,135 @@ query_device_firmware:
           min: 1
           max: 254
           mode: box
+
+run_sequence:
+  name: Run Light Sequence
+  description: Send a whole scene in order, once per step. Each step needs a mesh_address (1-254, a group address, or 65535 for all) and one of on, brightness_pct, rgb_color, color_temp_pct, store_animation, play_animation or play_built_in. Repeat steps that must not be missed.
+  fields:
+    entry_id:
+      name: Hub Entry ID
+      selector:
+        text:
+    steps:
+      name: Steps
+      required: true
+      example: '[{"mesh_address": 65535, "store_animation": {"colors": [[255, 0, 0], [0, 255, 0]], "transition": "fade", "timing": 100}}, {"mesh_address": 65535, "play_animation": 2}]'
+      selector:
+        object:
+
+get_power_timer_programs:
+  name: Get Power Timer Programs
+  description: Returns the iTimer Pro's power state, sunrise and sunset, and every program with its schedule. A schedule is empty when the program has more than one event or can't be read.
+  fields:
+    entry_id:
+      name: Power Timer Entry ID
+      description: Needed only when there's more than one power timer.
+      selector:
+        text:
+
+save_power_timer_program:
+  name: Save Power Timer Program
+  description: Stores a program that turns the power on and off on chosen days. Leave out the program number to add a new one. Returns the program number. Programs 1 and 2 are built in and can't be changed.
+  fields:
+    entry_id:
+      name: Power Timer Entry ID
+      description: Needed only when there's more than one power timer.
+      selector:
+        text:
+    program:
+      name: Program Number
+      description: 3 to 10. Leave out to use the next free number.
+      selector:
+        number:
+          min: 3
+          max: 10
+          mode: box
+    days:
+      name: Days
+      description: Days the power comes on. Every day if left out.
+      example: '["mon", "wed", "fri"]'
+      selector:
+        select:
+          multiple: true
+          options: [mon, tue, wed, thu, fri, sat, sun]
+    turn_on:
+      name: Turn On At
+      required: true
+      selector:
+        select:
+          options: [time, sunset, sunrise]
+    on_time:
+      name: On Time
+      description: Needed when Turn On At is time.
+      example: "18:30"
+      selector:
+        time:
+    on_offset:
+      name: Minutes Before Sunset or Sunrise
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 59
+    turn_off:
+      name: Turn Off At
+      required: true
+      selector:
+        select:
+          options: [time, sunrise, duration]
+    off_time:
+      name: Off Time
+      description: Needed when Turn Off At is time.
+      example: "23:00"
+      selector:
+        time:
+    off_offset:
+      name: Minutes Before Sunrise
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 59
+    duration:
+      name: Minutes On
+      description: Needed when Turn Off At is duration, which needs a turn-on time.
+      selector:
+        number:
+          min: 1
+          max: 1439
+
+delete_power_timer_program:
+  name: Delete Power Timer Program
+  description: Removes one of your own programs. If it's running, the timer switches to Dusk to Midnight first.
+  fields:
+    entry_id:
+      name: Power Timer Entry ID
+      description: Needed only when there's more than one power timer.
+      selector:
+        text:
+    program:
+      name: Program Number
+      required: true
+      selector:
+        number:
+          min: 3
+          max: 10
+          mode: box
+
+select_power_timer_program:
+  name: Select Power Timer Program
+  description: Chooses the program the timer follows, by number. The Program picker does the same by name.
+  fields:
+    entry_id:
+      name: Power Timer Entry ID
+      description: Needed only when there's more than one power timer.
+      selector:
+        text:
+    program:
+      name: Program Number
+      required: true
+      selector:
+        number:
+          min: 1
+          max: 10
+          mode: box
