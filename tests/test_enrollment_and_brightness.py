@@ -2,7 +2,7 @@
 
 from copy import deepcopy
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import ANY, AsyncMock, Mock, patch
 
 import pytest
 from homeassistant.core import HomeAssistant
@@ -152,9 +152,13 @@ async def test_turn_on_sends_no_implicit_brightness(address, known_level):
         return True
 
     hub._async_send_command = send
+    hub._notify_state_change = Mock()
+    hub._schedule_status_checks = Mock()
     assert await hub.async_turn_on(address)
     assert sent == [(address, b'ON', 'turn on')]
     hub.protocol.generate_luminance_command.assert_not_called()
+    if known_level is not None and address != 0x8011:
+        assert hub.light_states[9] == {'luminance': known_level, 'is_on': True, 'last_seen': ANY}
 
 
 @pytest.mark.asyncio
@@ -175,3 +179,44 @@ async def test_turn_on_failure_is_not_followed_by_brightness():
     hub._async_send_command = AsyncMock(return_value=False)
     assert not await hub.async_turn_on(9)
     assert hub._async_send_command.await_count == 1
+
+
+def _hub_with_lights():
+    hub = object.__new__(BTAllianceMeshCoordinator)
+    hub.light_states = {
+        9: {'is_on': True, 'online': True},
+        10: {'is_on': True, 'online': True},
+        11: {'is_on': True, 'online': False},
+    }
+    hub.mesh_groups = {0x8013: {'name': 'Middles'}}
+    hub.get_group_members = lambda group: {10} if group == 0x8013 else set()
+    hub._notify_state_change = Mock()
+    hub._schedule_status_checks = Mock()
+    return hub
+
+
+def test_all_light_command_shows_on_every_reachable_light_before_reports_arrive():
+    hub = _hub_with_lights()
+    hub._expect(0xFFFF, is_on=False)
+    assert hub.light_states[9]['is_on'] is False
+    assert hub.light_states[10]['is_on'] is False
+    # An offline light is left for its own report.
+    assert hub.light_states[11]['is_on'] is True
+    hub._notify_state_change.assert_called_once()
+    hub._schedule_status_checks.assert_called_once()
+
+
+def test_group_command_changes_only_its_members():
+    hub = _hub_with_lights()
+    hub._expect(0x8013, **hub._rgb_change(0, 255, 0))
+    assert hub.light_states[10]['color_mode'] == 'rgb'
+    assert (hub.light_states[10]['red'], hub.light_states[10]['green']) == (0, 255)
+    assert 'color_mode' not in hub.light_states[9]
+
+
+def test_sequence_steps_become_expected_changes():
+    hub = _hub_with_lights()
+    assert hub._step_change({'mesh_address': 9, 'on': False}) == {'is_on': False}
+    assert hub._step_change({'mesh_address': 9, 'brightness_pct': 0})['is_on'] is False
+    assert hub._step_change({'mesh_address': 9, 'color_temp_pct': 40})['color_mode'] == 'color_temp'
+    assert hub._step_change({'mesh_address': 9, 'play_animation': 2}) == {}

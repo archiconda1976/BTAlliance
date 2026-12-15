@@ -16,6 +16,7 @@ from homeassistant.components.bluetooth import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
@@ -42,6 +43,7 @@ from .discovery import discovered_devices, discovered_networks, advertisement, n
 from .const import CONF_DISCOVERY_MODE, DISCOVERY_AUTOMATIC, DISCOVERY_APPROVAL
 from .const import CONF_MESH_GROUPS, NOTIFY_GROUPS
 from .groups import validate_group_address, aggregate_group_state
+from .animations import BUILT_IN, BUILT_IN_EFFECTS, EFFECTS, PLAY_ACTIONS, SLOTS, Animation
 from .device_types import device_type_name
 from .network_management import manage_device
 from .share_settings import IMPORT_KEY
@@ -64,6 +66,10 @@ FALLBACK_GATEWAY_SESSION_BACKOFF = 900.0
 COMMAND_BURST_COUNT = 5
 COMMAND_BURST_DELAY = 0.35
 COMMAND_WRITE_WITH_RESPONSE = True
+# Lights told to start within this time of each other appear to start together.
+SEQUENCE_START_DELAY = 0.06
+# Seconds after the last command to ask every light for its status. Some reports get lost.
+STATUS_CHECK_DELAYS = (1.5, 5.0)
 NETWORK_CHANGE_ADVERTISEMENT_GRACE = 30.0
 
 
@@ -140,6 +146,8 @@ class BTAllianceMeshCoordinator(DataUpdateCoordinator):
         self._group_membership_lock = asyncio.Lock()
         self._new_group_callback: Callable[[int], None] | None = None
         self.last_group_operation: dict[str, Any] | None = None
+        # What was last started here. The fixtures do not report what they are playing.
+        self.active_effects: dict[int, str] = {}
         self._management_active = False
         self.last_device_operation: dict[str, Any] | None = None
         self.infrastructure_mesh_addresses = infrastructure_mesh_addresses or set()
@@ -201,6 +209,7 @@ class BTAllianceMeshCoordinator(DataUpdateCoordinator):
         
         # Light state cache per mesh address
         self.light_states: Dict[int, Dict[str, Any]] = {}
+        self._cancel_status_checks: list[Callable[[], None]] = []
 
         # Infrastructure node state cache per mesh address
         self.infrastructure_states: Dict[int, Dict[str, Any]] = {
@@ -720,14 +729,18 @@ class BTAllianceMeshCoordinator(DataUpdateCoordinator):
             self._state_callbacks.pop(mesh_addr, None)
     
     def _notify_state_change(self, mesh_addr: int) -> None:
-        """Notify registered callback of state change."""
+        """Notify registered callback of state change. The broadcast address means everything."""
+        if mesh_addr == BROADCAST_ADDRESS:
+            for callbacks in list(self._state_callbacks.values()):
+                for callback in list(callbacks):
+                    callback()
+            return
         callbacks = list(self._state_callbacks.get(mesh_addr, []))
         for group in self.mesh_groups:
             if mesh_addr in self.get_group_members(group):
                 callbacks.extend(self._state_callbacks.get(group, []))
         # Also notify broadcast listeners
-        if mesh_addr != BROADCAST_ADDRESS:
-            callbacks.extend(self._state_callbacks.get(BROADCAST_ADDRESS, []))
+        callbacks.extend(self._state_callbacks.get(BROADCAST_ADDRESS, []))
 
         for callback in callbacks:
             callback()
@@ -827,6 +840,12 @@ class BTAllianceMeshCoordinator(DataUpdateCoordinator):
                 )
                 return
 
+            previous = self.light_states.get(response_addr)
+            if not parsed['is_on'] and previous:
+                # A light that's off reports its channels as zero. Keep the colour it will come back with.
+                parsed = {**parsed, **{key: previous[key] for key in
+                                       ('red', 'green', 'blue', 'color_temp', 'warm', 'cool')
+                                       if key in previous}}
             state = {
                 'is_on': parsed['is_on'],
                 'luminance': parsed['luminance'],
@@ -1114,7 +1133,14 @@ class BTAllianceMeshCoordinator(DataUpdateCoordinator):
         # Setup notifications
         try:
             _LOGGER.debug("Enabling notifications...")
-            await self.client.start_notify(NOTIFY_UUID_STR, self._on_notification)
+            try:
+                await self.client.start_notify(NOTIFY_UUID_STR, self._on_notification)
+            except BleakError as err:
+                # The lights' status characteristic has no client config
+                # descriptor. Writing 0x01 to it is what turns status on, but
+                # an ESPHome proxy refuses start_notify without a descriptor.
+                if not await self._async_listen_without_descriptor():
+                    raise err
             await self.client.write_gatt_char(NOTIFY_UUID_STR, bytes([0x01]), response=True)
             _LOGGER.debug("Notifications enabled")
         except Exception as e:
@@ -1132,6 +1158,28 @@ class BTAllianceMeshCoordinator(DataUpdateCoordinator):
         
         return True
     
+    async def _async_listen_without_descriptor(self) -> bool:
+        """Have an ESPHome proxy forward the status characteristic's notifications.
+
+        Returns False when the connection isn't through an ESPHome proxy.
+        """
+        backend = getattr(self.client, "_backend", None)
+        api = getattr(backend, "_client", None)
+        address = getattr(backend, "_address_as_int", None)
+        if api is None or address is None or not hasattr(api, "bluetooth_gatt_start_notify"):
+            return False
+        characteristic = self.client.services.get_characteristic(NOTIFY_UUID_STR)
+        if characteristic is None:
+            return False
+        await api.bluetooth_gatt_start_notify(
+            address,
+            characteristic.handle,
+            lambda _handle, data: self._on_notification(characteristic, bytearray(data)),
+            30.0,
+        )
+        _LOGGER.debug("Listening for status through the ESPHome proxy without a descriptor")
+        return True
+
     def _on_disconnect(self, client: BleakClient) -> None:
         """Handle disconnection."""
         if client is not self.client:
@@ -1150,6 +1198,9 @@ class BTAllianceMeshCoordinator(DataUpdateCoordinator):
     
     async def async_disconnect(self) -> None:
         """Disconnect from gateway."""
+        for cancel in getattr(self, '_cancel_status_checks', []):
+            cancel()
+        self._cancel_status_checks = []
         if self.client and self.client.is_connected:
             await self.client.disconnect()
         self.client = None
@@ -1260,15 +1311,16 @@ class BTAllianceMeshCoordinator(DataUpdateCoordinator):
             mesh_addr,
             lambda: self.protocol.generate_on_off_command(True),
             "turn on",
-        )
+        ) and self._expect(mesh_addr, is_on=True)
     
     async def async_turn_off(self, mesh_addr: int) -> bool:
         """Turn off light at mesh address."""
+        self._clear_effects(mesh_addr)
         return await self._async_send_command(
             mesh_addr,
             lambda: self.protocol.generate_on_off_command(False),
             "turn off",
-        )
+        ) and self._expect(mesh_addr, is_on=False)
     
     async def async_set_brightness(self, mesh_addr: int, brightness: int) -> bool:
         """Set brightness (0-255 HA scale, converted to 0-100)."""
@@ -1277,24 +1329,170 @@ class BTAllianceMeshCoordinator(DataUpdateCoordinator):
             mesh_addr,
             lambda: self.protocol.generate_luminance_command(level),
             "set brightness",
-        )
+        ) and self._expect(mesh_addr, **self._brightness_change(level))
     
     async def async_set_rgb(self, mesh_addr: int, red: int, green: int, blue: int) -> bool:
         """Set RGB color."""
+        self._clear_effects(mesh_addr)
         return await self._async_send_command(
             mesh_addr,
             lambda: self.protocol.generate_rgb_command(red, green, blue),
             "set RGB",
-        )
+        ) and self._expect(mesh_addr, **self._rgb_change(red, green, blue))
     
     async def async_set_color_temp(self, mesh_addr: int, color_temp_pct: int) -> bool:
         """Set color temperature (0=warm, 100=cool)."""
+        self._clear_effects(mesh_addr)
         return await self._async_send_command(
             mesh_addr,
             lambda: self.protocol.generate_color_temp_command(color_temp_pct),
             "set color temperature",
-        )
+        ) and self._expect(mesh_addr, **self._color_temp_change(color_temp_pct))
     
+    async def async_start_effect(self, mesh_addr: int, effect: str) -> None:
+        """Start one of the effects, storing it first unless the fixture already has it."""
+        if effect in BUILT_IN_EFFECTS:
+            stop = {"mesh_address": mesh_addr, "color_temp_pct": 0}
+            play = {"mesh_address": mesh_addr, "play_built_in": BUILT_IN_EFFECTS[effect]}
+            await self.async_run_sequence([{"mesh_address": mesh_addr, "on": True}, stop, stop, play, play])
+            self.active_effects[mesh_addr] = effect
+            return
+        animation = EFFECTS[effect]
+        store = {"mesh_address": mesh_addr, "store_animation": animation}
+        play = {"mesh_address": mesh_addr, "play_animation": len(animation.colors)}
+        # A light that's already playing visibly starts over on every store, so stop it with a plain color first.
+        stop = {"mesh_address": mesh_addr, "rgb_color": animation.colors[0]}
+        # Repeated for lights that miss a packet.
+        await self.async_run_sequence(
+            [{"mesh_address": mesh_addr, "on": True}, stop, stop, store, store, play, play])
+        self.active_effects[mesh_addr] = effect
+
+    def _clear_effects(self, mesh_addr: int) -> None:
+        """Forget effects that a new colour or a switch-off has replaced."""
+        if not getattr(self, 'active_effects', None):
+            return
+        if mesh_addr == BROADCAST_ADDRESS:
+            self.active_effects.clear()
+        else:
+            for address in {mesh_addr, *self.get_group_members(mesh_addr)}:
+                self.active_effects.pop(address, None)
+
+    def _sequence_commands(self, step: dict[str, Any]) -> list[Callable[[], bytearray]]:
+        """Return the packets for one step."""
+        protocol = self.protocol
+        if "on" in step:
+            return [lambda: protocol.generate_on_off_command(step["on"])]
+        if "brightness_pct" in step:
+            return [lambda: protocol.generate_luminance_command(step["brightness_pct"])]
+        if "rgb_color" in step:
+            return [lambda: protocol.generate_rgb_command(*step["rgb_color"])]
+        if "color_temp_pct" in step:
+            return [lambda: protocol.generate_color_temp_command(step["color_temp_pct"])]
+        if "store_animation" in step:
+            animation: Animation = step["store_animation"]
+            return [lambda part=part: protocol.generate_animation_fragment(part) for part in animation.fragments()]
+        slot = BUILT_IN[step["play_built_in"]] if "play_built_in" in step else SLOTS[step["play_animation"]]
+        return [lambda: protocol.generate_play_animation(slot)]
+
+    async def async_run_sequence(self, steps: list[dict[str, Any]]) -> None:
+        """Send steps once each, in order, without waiting between lights.
+
+        Commands elsewhere repeat five times, nearly two seconds each, which makes a scene
+        crawl across a yard. Callers repeat the steps that matter instead.
+        """
+        for step in steps:
+            address = step["mesh_address"]
+            if address != BROADCAST_ADDRESS and self.is_excluded_address(address):
+                raise HomeAssistantError(f"Mesh address {address} is excluded")
+        if not self.login_valid and not self._management_active:
+            # Polling only tries again once a minute.
+            await self.async_connect()
+        async with self._command_lock:
+            if self._management_active or not self.login_valid or self.client is None:
+                raise HomeAssistantError("The lights are not connected")
+            packets = [(step["mesh_address"], any(action in step for action in PLAY_ACTIONS), command)
+                       for step in steps for command in self._sequence_commands(step)]
+            try:
+                for index, (address, is_start, command) in enumerate(packets):
+                    self.protocol.set_target_address(address)
+                    await self.client.write_gatt_char(
+                        COMMAND_UUID_STR, bytes(command()), response=COMMAND_WRITE_WITH_RESPONSE)
+                    if index + 1 < len(packets):
+                        together = is_start and packets[index + 1][1]
+                        await asyncio.sleep(SEQUENCE_START_DELAY if together else COMMAND_BURST_DELAY)
+            except (BleakError, TimeoutError, AttributeError) as err:
+                raise HomeAssistantError(f"The sequence was interrupted: {err}") from err
+        for step in steps:
+            if step.get("on") is not True and "brightness_pct" not in step:
+                self._clear_effects(step["mesh_address"])
+            self._expect(step["mesh_address"], **self._step_change(step))
+
+    @staticmethod
+    def _brightness_change(level: int) -> dict[str, Any]:
+        return {'luminance': level, 'is_on': level > 0}
+
+    @staticmethod
+    def _rgb_change(red: int, green: int, blue: int) -> dict[str, Any]:
+        return {'red': red, 'green': green, 'blue': blue, 'color_mode': 'rgb'}
+
+    @staticmethod
+    def _color_temp_change(percent: int) -> dict[str, Any]:
+        return {'color_temp': percent, 'red': 0, 'green': 0, 'blue': 0, 'color_mode': 'color_temp'}
+
+    def _step_change(self, step: dict[str, Any]) -> dict[str, Any]:
+        if "on" in step:
+            return {'is_on': bool(step["on"])}
+        if "brightness_pct" in step:
+            return self._brightness_change(step["brightness_pct"])
+        if "rgb_color" in step:
+            return self._rgb_change(*step["rgb_color"])
+        if "color_temp_pct" in step:
+            return self._color_temp_change(step["color_temp_pct"])
+        return {}
+
+    def _expect(self, mesh_addr: int, **changes: Any) -> bool:
+        """Show what a sent command will do, then ask the lights to confirm it.
+
+        Status reports travel back through the mesh and some get lost, so a light that
+        obeyed could otherwise keep showing its old state. The follow-up queries correct
+        any light that really missed the command.
+        """
+        states = getattr(self, 'light_states', None)
+        if not states:
+            return True
+        if mesh_addr == BROADCAST_ADDRESS:
+            targets = set(states)
+        elif mesh_addr in getattr(self, 'mesh_groups', {}):
+            targets = self.get_group_members(mesh_addr)
+        else:
+            targets = {mesh_addr}
+        now = time.time()
+        changed = False
+        for address in targets:
+            state = states.get(address)
+            if not changes or not state or state.get('online') is False:
+                continue
+            state.update(changes)
+            state['last_seen'] = now
+            changed = True
+        if changed:
+            self._notify_state_change(BROADCAST_ADDRESS)
+        self._schedule_status_checks()
+        return True
+
+    def _schedule_status_checks(self) -> None:
+        """Ask every light for its status shortly after the last command, twice."""
+        for cancel in getattr(self, '_cancel_status_checks', []):
+            cancel()
+
+        @callback
+        def check(_now: Any) -> None:
+            self.entry.async_create_background_task(
+                self.hass, self.async_broadcast_query_status(), "btalliance_status_check")
+
+        self._cancel_status_checks = [async_call_later(self.hass, delay, check)
+                                      for delay in STATUS_CHECK_DELAYS]
+
     async def async_query_status(self, mesh_addr: int) -> bool:
         """Query status of specific device."""
         return await self._async_send_command(

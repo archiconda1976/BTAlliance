@@ -31,6 +31,21 @@
           "enrolled_mesh_addresses": "Approved Light Addresses (Approval Mode Only)",
           "discovery_mode": "Discovery Mode"
         }
+      },
+      "power_timer": {
+        "title": "iTimer Pro Power Timer",
+        "description": "Enter the timer's six-digit PIN, the one the itPRO app uses. Unless someone changed it, it's 123456. Close itPRO and other apps first, because the timer accepts one connection at a time.",
+        "data": {
+          "address": "Timer",
+          "pin": "PIN"
+        }
+      },
+      "setup": {
+        "title": "Alliance Outdoor Lighting",
+        "menu_options": {
+          "network": "Light Network",
+          "power_timer": "iTimer Pro Power Timer"
+        }
       }
     },
     "abort": {
@@ -40,7 +55,8 @@
     },
     "error": {
       "invalid_settings": "Check the network name (1-10 UTF-8 bytes), password (1-16 bytes), mesh addresses (1-254), and comma-separated MAC addresses.",
-      "device_unavailable": "The selected device is no longer visible."
+      "device_unavailable": "The selected device is no longer visible.",
+      "invalid_pin": "The timer refused the PIN. It must be six digits."
     }
   },
   "options": {
@@ -75,12 +91,19 @@
       "share_wait": {
         "title": "Waiting for Share Settings",
         "description": "In the legacy app, open Share Settings and send to Home Assistant. Phone success means received, not imported. This form automatically advances to review; select devices/groups and confirm there to apply names and groups. Listener: {state}. Rejected packets: {rejected}. The listener closes after five minutes or one accepted export. Closing this dialog does not immediately stop the listener; use Stop below. HA also shows a receipt notification. Unconfirmed reviews survive reloads for 24 hours.",
-        "data": {"stop": "Stop Listener and Discard Import"}
+        "data": {
+          "stop": "Stop Listener and Discard Import"
+        }
       },
       "share_preview": {
         "title": "Review App Import",
         "description": "Network: {network}. Received {devices} devices and {groups} groups. Select only devices you own; phone inventories can contain stale or neighboring devices. Existing light addresses are preselected. Group members must also be imported devices. Imports retain app names and membership hints, not live status or verified identities. Credentials are ignored. No lighting controls or membership changes are sent; normal discovery resumes after reload. Existing Home Assistant custom names are preserved.",
-        "data": {"devices": "Devices to Import", "groups": "Groups to Import", "confirm": "Confirm Selected Import", "discard": "Discard Received Import"}
+        "data": {
+          "devices": "Devices to Import",
+          "groups": "Groups to Import",
+          "confirm": "Confirm Selected Import",
+          "discard": "Discard Received Import"
+        }
       },
       "passive_settings": {
         "title": "Passive Network Monitor",
@@ -121,7 +144,8 @@
     "abort": {
       "share_timed_out": "The receiver window expired. Start a new import to try again.",
       "no_devices_found": "No devices are visible on this hub's network.",
-      "already_configured": "Another hub already uses that network."
+      "already_configured": "Another hub already uses that network.",
+      "no_options": "The power timer has no options."
     },
     "error": {
       "share_busy": "Another hub has an active listener or pending import. Stop or finish that import first.",

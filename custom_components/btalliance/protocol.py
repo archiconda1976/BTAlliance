@@ -13,7 +13,7 @@ from .const import (
     MODE_RGB, MODE_COLOR_TEMP, VENDOR_ID, BROADCAST_ADDRESS
 )
 from .const import COMMAND_QUERY_FIRMWARE, NOTIFY_FIRMWARE, DEFAULT_LONG_TERM_KEY
-from .const import COMMAND_GROUP_MEMBERSHIP, COMMAND_QUERY_GROUPS, NOTIFY_GROUPS
+from .const import COMMAND_GROUP_MEMBERSHIP, COMMAND_QUERY_GROUPS, COMMAND_STORE_ANIMATION, MODE_PLAY_ANIMATION, NOTIFY_GROUPS
 from .groups import validate_group_address
 from .discovery import validate_network_name, validate_password
 from .crypto import TelinkCrypto
@@ -177,6 +177,18 @@ class TelinkProtocol:
         data[11] = max(0, min(100, color_temp))
         return self._encrypt_command(data)
     
+    def generate_animation_fragment(self, fragment: bytes) -> bytearray:
+        """Store one piece of a colour loop. Nothing starts playing."""
+        data = self._build_command_frame(COMMAND_STORE_ANIMATION)
+        data[10:10 + len(fragment)] = fragment
+        return self._encrypt_command(data)
+
+    def generate_play_animation(self, slot: int) -> bytearray:
+        """Start the colour loop stored in a fixture slot."""
+        data = self._build_command_frame(COMMAND_SET_RGB_LUM)
+        data[10:12] = bytes([MODE_PLAY_ANIMATION, slot])
+        return self._encrypt_command(data)
+
     def generate_query_status_command(self) -> bytearray:
         """Generate status query command."""
         data = self._build_command_frame(COMMAND_QUERY_STATUS)
@@ -246,7 +258,10 @@ class TelinkProtocol:
             result['warm'] = decrypted[14]
             result['cool'] = decrypted[15]
             result['luminance'] = decrypted[16]
-            result['is_on'] = result['luminance'] > 0 or result['warm'] > 0 or result['cool'] > 0
+            # The luminance byte keeps the brightness level while the light is off. Only the
+            # output channels drop to zero, so a light is on when one of them is lit.
+            result['is_on'] = result['luminance'] > 0 and any(
+                decrypted[index] for index in (10, 11, 12, 14, 15))
             
         elif opcode == NOTIFY_LIGHT_STATUS:
             records = []

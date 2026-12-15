@@ -6,8 +6,9 @@ from typing import Any
 
 import voluptuous as vol
 from homeassistant import config_entries
+from homeassistant.components import bluetooth
 from homeassistant.components.bluetooth import BluetoothServiceInfoBleak
-from homeassistant.const import CONF_ADDRESS
+from homeassistant.const import CONF_ADDRESS, CONF_PIN
 from homeassistant.core import callback
 from homeassistant.data_entry_flow import FlowResult
 from homeassistant.exceptions import HomeAssistantError
@@ -30,7 +31,8 @@ from .device_types import device_type_name
 from .groups import validate_group_address
 from .share_settings import (IMPORT_KEY, LISTENER_KEY, ShareSettingsListener, select_import,
                              register_listener, restore_pending_import, import_enrollment_options)
-from .const import CONF_MESH_GROUPS
+from .const import CONF_MESH_GROUPS, CONF_ENTRY_TYPE, ENTRY_TYPE_POWER_TIMER
+from .power_timer import PowerTimerClient, WrongPin, is_power_timer, validate_pin, UNLOCK
 
 
 def network_selector(hass, default: str = DEFAULT_MESH_NAME):
@@ -85,12 +87,19 @@ class BTAllianceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     def __init__(self) -> None:
         self._setup_data: dict[str, Any] = {}
         self._discovered_device: BluetoothServiceInfoBleak | None = None
+        self._timer_address: str | None = None
 
     def _network_configured(self, name: str) -> bool:
         return any(entry.options.get(CONF_MESH_NAME, entry.data.get(CONF_MESH_NAME)) == name
                    for entry in self._async_current_entries())
 
     async def async_step_bluetooth(self, discovery_info: BluetoothServiceInfoBleak) -> FlowResult:
+        if is_power_timer(discovery_info):
+            await self.async_set_unique_id(normalize_mac(discovery_info.address))
+            self._abort_if_unique_id_configured()
+            self._timer_address = discovery_info.address
+            self.context["title_placeholders"] = {"name": "iTimer Pro"}
+            return await self.async_step_power_timer()
         node = advertisement(discovery_info)
         if not node or not node["mesh_name"]:
             return self.async_abort(reason="not_supported")
@@ -112,8 +121,56 @@ class BTAllianceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             description_placeholders={"name": self._discovered_device.name, "address": self._discovered_device.address},
         )
 
+    def _available_timers(self) -> list[str]:
+        """Return nearby power timers that are not set up yet."""
+        configured = {entry.unique_id for entry in self._async_current_entries()}
+        return sorted({info.address for info in bluetooth.async_discovered_service_info(self.hass)
+                       if is_power_timer(info) and normalize_mac(info.address) not in configured})
+
+    async def async_step_power_timer(self, user_input=None) -> FlowResult:
+        """Set up an iTimer Pro, checking its PIN first."""
+        timers = [self._timer_address] if self._timer_address else self._available_timers()
+        if not timers:
+            return self.async_abort(reason="no_devices_found")
+        errors = {}
+        if user_input is not None:
+            address = user_input.get(CONF_ADDRESS, timers[0])
+            try:
+                pin = validate_pin(user_input[CONF_PIN])
+                client = PowerTimerClient(self.hass, address, pin)
+                try:
+                    await client.async_request(UNLOCK, pin.encode())
+                finally:
+                    await client.async_close()
+            except (ValueError, WrongPin):
+                errors["base"] = "invalid_pin"
+            except HomeAssistantError:
+                errors["base"] = "device_unavailable"
+            else:
+                await self.async_set_unique_id(normalize_mac(address))
+                self._abort_if_unique_id_configured()
+                return self.async_create_entry(title="iTimer Pro", data={
+                    CONF_ENTRY_TYPE: ENTRY_TYPE_POWER_TIMER, CONF_ADDRESS: address, CONF_PIN: pin})
+        schema = {vol.Required(CONF_PIN): selector.TextSelector(
+            selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD))}
+        if len(timers) > 1:
+            schema = {vol.Required(CONF_ADDRESS, default=timers[0]): vol.In(timers), **schema}
+        return self.async_show_form(step_id="power_timer", errors=errors, data_schema=vol.Schema(schema))
+
+    async def async_step_setup(self, user_input=None) -> FlowResult:
+        """Choose what to add when a power timer is nearby."""
+        return self.async_show_menu(step_id="setup", menu_options=["network", "power_timer"])
+
+    async def async_step_network(self, user_input=None) -> FlowResult:
+        """Set up a light network after the menu."""
+        return await self.async_step_user(user_input or {})
+
     async def async_step_user(self, user_input=None) -> FlowResult:
         errors = {}
+        if user_input is None and self._available_timers():
+            return await self.async_step_setup()
+        # An empty answer comes from the menu and still needs the form.
+        user_input = user_input or None
         if user_input is not None:
             try:
                 validate_settings(user_input)
@@ -194,6 +251,8 @@ class BTAllianceOptionsFlow(config_entries.OptionsFlow):
             self._share_watched_listener = listener
 
     async def async_step_init(self, user_input=None) -> FlowResult:
+        if self.config_entry.data.get(CONF_ENTRY_TYPE) == ENTRY_TYPE_POWER_TIMER:
+            return self.async_abort(reason="no_options")
         if self.config_entry.data.get(CONF_DISCOVERY_MODE) == DISCOVERY_PASSIVE:
             return await self.async_step_passive_settings(user_input)
         return self.async_show_menu(step_id="init", menu_options=["settings", "manage_device", "manage_group", "share_settings"])
